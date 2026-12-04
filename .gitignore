@@ -1,0 +1,22 @@
+# Track only the files needed by the current application.
+/*
+!/server.py
+!/yolo_runtime.py
+!/excel_products.py
+!/product_ranking.py
+!/tool_fields.py
+!/index.html
+!/requirements.txt
+!/start.ps1
+!/export_onnx.py
+!/README.md
+!/DESIGN.md
+!/PRODUCT.md
+!/weights.pt
+!/weights.onnx
+!/weightsyolov11.pt
+!/Database/
+/Database/*
+!/Database/Cole.xlsx
+!/.gitignore
+!/.gitattributes

@@ -56,6 +56,8 @@ def find_products(detections, limit=10):
         products = [dict(row) for row in db.execute('SELECT * FROM excel_products')]
     ranked = {}
     for detection in detections:
+        if detection.get('head_only'):
+            continue
         fields = detection['fields']
         target_kind = kind(detection['label'])
         brand = normalized(fields.get('brand', ''))

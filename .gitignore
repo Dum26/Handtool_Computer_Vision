@@ -12,9 +12,14 @@
 !/README.md
 !/DESIGN.md
 !/PRODUCT.md
-!/weights.pt
-!/weights.onnx
-!/weightsyolov11.pt
+!/weights/
+/weights/*
+!/weights/weights.pt
+!/weights/weights.onnx
+!/weights/weightsyolov11.pt
+!/weights/weights_yolo26s_filtered.pt
+!/weights/weights_yolo11_filtered.pt
+!/weights/sizepn.pt
 !/Database/
 /Database/*
 !/Database/Cole.xlsx

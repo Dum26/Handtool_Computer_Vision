@@ -24,7 +24,7 @@ The short run checks execution only, not model accuracy.
 
 
 
-Sau khi thay `weights.pt`, xuất lại `weights.onnx` rồi chạy server:
+Sau khi thay `weights/weights.pt`, xuất lại `weights/weights.onnx` rồi chạy server:
 
 ```powershell
 .venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -32,5 +32,5 @@ Sau khi thay `weights.pt`, xuất lại `weights.onnx` rồi chạy server:
 .\start.ps1
 ```
 
-Mặc định sử dụng ONNX Runtime với TensorRT trên GPU, CUDA và CPU cho các phép toán dự phòng. Engine được lưu trong `.trt-cache` cạnh file `weights.onnx`; lần tạo engine đầu có thể mất vài phút. Đặt `$env:YOLO_BACKEND='onnx'` để dùng ONNX Runtime CUDA hoặc `$env:YOLO_BACKEND='torch'` để dùng PyTorch. Mô hình OCR có thể cần tải xuống trong lần đầu.
+Mặc định sử dụng ONNX Runtime với TensorRT trên GPU, CUDA và CPU cho các phép toán dự phòng. Engine được lưu trong `.trt-cache` cạnh file `weights/weights.onnx`; lần tạo engine đầu có thể mất vài phút. Đặt `$env:YOLO_BACKEND='onnx'` để dùng ONNX Runtime CUDA hoặc `$env:YOLO_BACKEND='torch'` để dùng PyTorch. Mô hình OCR có thể cần tải xuống trong lần đầu.
 

@@ -14,16 +14,19 @@ OPEN_IMAGE = Image.open
 from yolo_runtime import load_yolo
 from ultralytics import YOLO
 from ultralytics.engine.results import Boxes
-from excel_products import import_products, find_products
+from excel_products import import_products, find_products, catalog_values, sizes
+from character_reader import CharacterReader, extract_regions, assign_owner, select_sizes
+import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parent
 WEIGHTS = ROOT / 'weights'
 Image.MAX_IMAGE_PIXELS = 20_000_000
-MODELS = {'yolo26': load_yolo(WEIGHTS / 'weights.pt'), 'yolo11': YOLO(str(WEIGHTS / 'weightsyolov11.pt'))}
-FILTERED_YOLO26 = YOLO(str(WEIGHTS / 'weights_yolo26s_filtered.pt'))
-FILTERED_YOLO11 = YOLO(str(WEIGHTS / 'weights_yolo11_filtered.pt'))
-SIZEPN_MODEL = YOLO(str(WEIGHTS / 'sizepn.pt'))
+MODELS = {'yolo26': load_yolo(WEIGHTS / 'yolo26s_full.pt'), 'yolo11': YOLO(str(WEIGHTS / 'yolo11m_full.pt'))}
+FILTERED_YOLO26 = YOLO(str(WEIGHTS / 'yolo26s_loai_dau_hang.pt'))
+FILTERED_YOLO11 = YOLO(str(WEIGHTS / 'yolo11m_loai_dau_hang.pt'))
+SIZEPN_MODEL = YOLO(str(WEIGHTS / 'yolo_vung_ma_kich_thuoc.pt'))
+DIGIT_MODEL = YOLO(str(WEIGHTS / 'yolo26m_chu_so.pt'))
 FILTERED_CLASSES = [37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53]
 LABELS = {39: 'Cờ lê 2 đầu miệng', 40: 'Cờ lê 2 đầu vòng', 41: 'Cờ lê đầu tuýp đuôi chuột', 42: 'Cờ lê vòng miệng tự động', 43: 'Cờ lê vòng miệng', 44: 'Cờ lê xích'}
 HEAD_LABELS = {45: 'đầu đuôi chuột', 46: 'đầu miệng', 47: 'đầu tuýp', 48: 'đầu vòng', 49: 'đầu vòng tự động'}
@@ -50,6 +53,23 @@ def size_label(name):
     return name
 DEVICE = 0 if torch.cuda.is_available() else 'cpu'
 INFERENCE_LOCK = threading.Lock()
+
+
+CHARACTER_READER = CharacterReader(DIGIT_MODEL, DEVICE)
+REGION_MODES = ('sizepn', 'yolo11_sizepn', 'all_models', 'combined')
+FULL_DIGIT_MODES = ('yolo26_digits', 'combined_digits')
+TEXT_MODES = (*REGION_MODES, *FULL_DIGIT_MODES)
+
+
+def model_sizes(result, source):
+    observations = []
+    for region in extract_regions(result, include_size_classes=True):
+        if region['kind'] == 'size':
+            name = result.names[int(result.boxes.cls[region['id']])]
+            observations.append({'text': size_label('14' if name == '144' else name),
+                                 'confidence': region['confidence'], 'source': source,
+                                 'polygon': region['polygon'].tolist()})
+    return observations
 
 
 def merge_predictions(first, second):
@@ -115,17 +135,37 @@ def draw_detections(image, result):
 
 def remove_duplicates(result):
     keep = []
+    anchors = []
+    for box in sorted(result.boxes, key=lambda b: -float(b.conf.item())):
+        if int(box.cls.item()) not in HEAD_LABELS:
+            continue
+        bounds = box.xyxy[0]
+        center = (bounds[:2] + bounds[2:]) / 2
+        radius = float((bounds[2:] - bounds[:2]).max()) * 0.5
+        if not any(float(torch.linalg.vector_norm(center - point)) < min(radius, previous_radius)
+                   for point, previous_radius in anchors):
+            anchors.append((center, radius))
     for index in result.boxes.conf.argsort(descending=True).tolist():
         duplicate = False
         for previous in keep:
-            if int(result.boxes.cls[index]) != int(result.boxes.cls[previous]):
+            is_tool = int(result.boxes.cls[index]) in LABELS
+            previous_tool = int(result.boxes.cls[previous]) in LABELS
+            if int(result.boxes.cls[index]) != int(result.boxes.cls[previous]) and not (is_tool and previous_tool):
                 continue
             a, b = result.boxes.xyxy[index], result.boxes.xyxy[previous]
             intersection = (a[2:].minimum(b[2:]) - a[:2].maximum(b[:2])).clamp(min=0).prod()
             union = (a[2:] - a[:2]).prod() + (b[2:] - b[:2]).prod() - intersection
             box_iou = float(intersection / union.clamp(min=1))
-            is_tool = int(result.boxes.cls[index]) in LABELS
-            if box_iou < (0.25 if is_tool and result.masks is not None else 0.9):
+            threshold = 0.25 if is_tool and result.masks is not None else 0.9
+            if is_tool and previous_tool and result.masks is None:
+                endpoints = [point for point, _ in anchors if
+                             bool(((a[:2] <= point) & (point <= a[2:])).all()) or
+                             bool(((b[:2] <= point) & (point <= b[2:])).all())]
+                # Partial detections of one wrench can cover opposite ends.
+                # Keep overlapping tools when their boxes contain more than two distinct ends.
+                if 1 <= len(endpoints) <= 2:
+                    threshold = 0.6
+            if box_iou < threshold:
                 continue
             if result.masks is not None:
                 first, second = result.masks.data[index] > 0, result.masks.data[previous] > 0
@@ -176,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/api/detect':
             return self.send(404, {'error': 'Không tìm thấy chức năng.'})
         model_name = self.headers.get('X-YOLO-Model', 'yolo26')
-        if model_name not in (*MODELS, 'combined', 'sizepn', 'yolo11_sizepn', 'all_models'):
+        if model_name not in (*MODELS, *TEXT_MODES):
             return self.send(400, {'error': 'Invalid model'})
         try:
             size = int(self.headers.get('Content-Length', '0'))
@@ -194,8 +234,10 @@ class Handler(BaseHTTPRequestHandler):
         except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
             return self.send(400, {'error': 'Ảnh bị lỗi hoặc quá lớn. Hãy chọn ảnh khác.'})
         try:
-            if model_name in ('sizepn', 'yolo11_sizepn', 'all_models'):
-                parts_models = ([FILTERED_YOLO26, FILTERED_YOLO11] if model_name == 'all_models' else
+            text_regions = []
+            size_observations = []
+            if model_name in REGION_MODES:
+                parts_models = ([FILTERED_YOLO26, FILTERED_YOLO11] if model_name in ('all_models', 'combined') else
                                 [FILTERED_YOLO26 if model_name == 'sizepn' else FILTERED_YOLO11])
                 with ThreadPoolExecutor(max_workers=len(parts_models) + 1) as pool:
                     parts_futures = [pool.submit(model.predict, image, conf=0.25, device=DEVICE, verbose=False, classes=FILTERED_CLASSES) for model in parts_models]
@@ -203,19 +245,27 @@ class Handler(BaseHTTPRequestHandler):
                     parts_results = [future.result()[0] for future in parts_futures]
                     size_result = size_future.result()[0]
                 result = merge_predictions(*parts_results) if len(parts_results) == 2 else parts_results[0]
-                if size_result.names != {0: 'Kich Thuoc', 1: 'Ma San Pham'}:
-                    raise ValueError('Unexpected size/model code classes')
-                rows = size_result.boxes.data.cpu().clone()
-                rows[:, 5] = torch.where(rows[:, 5] == 0, 54, 50)
-                result.boxes = Boxes(torch.cat((result.boxes.data.cpu(), rows)), result.orig_shape)
+                text_regions = extract_regions(size_result)
+                rows = []
+                for region in text_regions:
+                    polygon = region['polygon']
+                    rows.append([*polygon.min(axis=0), *polygon.max(axis=0), region['confidence'], 54 if region['kind'] == 'size' else 50])
+                if rows:
+                    result.boxes = Boxes(torch.cat((result.boxes.data.cpu(), torch.tensor(rows, dtype=torch.float32))), result.orig_shape)
                 result.names = {**result.names, 54: 'Kich Thuoc'}
-            elif model_name == 'combined':
+            elif model_name == 'combined_digits':
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     futures = [pool.submit(model.predict, image, conf=0.25, device=DEVICE, verbose=False) for model in MODELS.values()]
                     first, second = [future.result()[0] for future in futures]
+                size_observations = model_sizes(first, 'YOLO26 Small') + model_sizes(second, 'YOLO11 Medium')
                 result = merge_predictions(first, second)
+                text_regions = extract_regions(result, include_size_classes=True)
             else:
-                result = MODELS[model_name].predict(image, conf=0.25, device=DEVICE, verbose=False)[0]
+                model = MODELS['yolo26'] if model_name == 'yolo26_digits' else MODELS[model_name]
+                result = model.predict(image, conf=0.25, device=DEVICE, verbose=False)[0]
+                if model_name == 'yolo26_digits':
+                    size_observations = model_sizes(result, 'YOLO26 Small')
+                    text_regions = extract_regions(result, include_size_classes=True)
             result.names = {cls: '14' if name == '144' else name for cls, name in result.names.items()}
             result = remove_duplicates(result)
             detections = []
@@ -250,6 +300,13 @@ class Handler(BaseHTTPRequestHandler):
                     if owners:
                         owner = min(owners, key=lambda i: float((result.boxes.xyxy[i][2:] - result.boxes.xyxy[i][:2]).prod()))
                         assigned[owner].append(region)
+            tool_polygons = {}
+            for index in tools:
+                x1, y1, x2, y2 = result.boxes.xyxy[index].tolist()
+                tool_polygons[index] = np.array([[x1,y1],[x2,y1],[x2,y2],[x1,y2]], np.float32)
+            for region in text_regions:
+                region['owner'] = assign_owner(region['polygon'], tool_polygons)
+            readings = []
             for index in tools:
                 box = result.boxes[index]
                 fields = {'code': [], 'other': [], 'brand': []}
@@ -257,17 +314,54 @@ class Handler(BaseHTTPRequestHandler):
                     region_box = result.boxes[region]
                     cls = int(region_box.cls.item())
                     if cls < 37:
-                        fields['other'].append(size_label(result.names[cls]))
-                    elif cls == 50:
+                        if model_name not in FULL_DIGIT_MODES:
+                            fields['other'].append(size_label(result.names[cls]))
+                    elif cls in (50, 54):
                         continue
                     else:
                         fields['brand'].append((float(region_box.conf.item()), result.names[cls].removeprefix('Logo ')))
                 brand = max(fields['brand'], default=(0, ''))[1]
-                fields = {'code': ' · '.join(dict.fromkeys(fields['code'])),
+                owned_readings = []
+                if model_name in TEXT_MODES:
+                    expected = catalog_values(LABELS[int(box.cls.item())], brand)
+                    for region in sorted(text_regions, key=lambda r: r['kind'] != 'code'):
+                        if region['owner'] != index:
+                            continue
+                        reading = CHARACTER_READER.read(image, region, expected[region['kind']])
+                        reading['owner_index'] = index
+                        readings.append(reading)
+                        owned_readings.append(reading)
+                        if reading['selected']:
+                            fields['code' if region['kind'] == 'code' else 'other'].append(reading['selected'])
+                            if region['kind'] == 'code' and len(set(fields['code'])) == 1:
+                                expected = catalog_values(LABELS[int(box.cls.item())], brand, reading['selected'])
+                codes = list(dict.fromkeys(fields['code']))
+                size_choices = []
+                if model_name in FULL_DIGIT_MODES:
+                    observations = [item for item in size_observations if assign_owner(item['polygon'], tool_polygons) == index]
+                    observations += [{'text': r['selected'], 'confidence': r['confidence'], 'source': 'YOLO26m chữ số', 'polygon': r['polygon']}
+                                     for r in owned_readings if r['kind'] == 'size' and r['selected']]
+                    size_choices = select_sizes(observations)
+                    fields['other'] = [item['text'] for item in size_choices]
+                size_conflict = None
+                if len(codes) == 1:
+                    known_sizes = catalog_values(LABELS[int(box.cls.item())], brand, codes[0], exact_code_only=True)['size']
+                    valid = [value for value in fields['other'] if any(sizes(value) and sizes(value) <= sizes(known) for known in known_sizes)]
+                    if known_sizes and fields['other'] and len(valid) != len(fields['other']):
+                        size_conflict = {'observed': list(dict.fromkeys(fields['other'])), 'catalog': list(dict.fromkeys(known_sizes))}
+                fields = {'code': codes[0] if len(codes) == 1 else '',
                           'other': ' · '.join(sorted_sizes(fields['other'])), 'brand': brand}
                 detections.append({'label': LABELS[int(box.cls.item())],
                                    'confidence': round(float(box.conf.item()) * 100, 1),
-                                   'fields': fields})
+                                   'fields': fields, 'text_regions': owned_readings, 'size_conflict': size_conflict, 'size_choices': size_choices,
+                                   'code_candidates': list({c['text'] for r in owned_readings if r['kind'] == 'code' for c in r['candidates'] if c['confidence'] >= 0.5}),
+                                   'size_candidates': list({c['text'] for r in owned_readings if r['kind'] == 'size' for c in r['candidates'] if c['confidence'] >= 0.5})})
+            for region in text_regions:
+                if region['owner'] is None:
+                    reading = CHARACTER_READER.read(image, region)
+                    reading['owner_index'] = None
+                    reading['assignment_status'] = 'unassigned_or_ambiguous'
+                    readings.append(reading)
             if not tools:
                 detections = fallback_heads(result.boxes)
             output = io.BytesIO()
@@ -279,9 +373,10 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
                 products, product_error = [], True
             self.send(200, {'detections': detections,
-                            'products': products, 'product_error': product_error,
+                            'products': products, 'product_error': product_error, 'text_regions': readings,
                             'image': 'data:image/jpeg;base64,' + base64.b64encode(output.getvalue()).decode()})
         except Exception:
+            traceback.print_exc()
             self.log_error('Inference failed')
             self.send(500, {'error': 'Không xử lý được ảnh. Hãy thử ảnh khác.'})
 
@@ -293,7 +388,7 @@ if __name__ == '__main__':
         traceback.print_exc()
     print('Đang nạp và khởi động model...', flush=True)
     warmup = Image.new('RGB', (640, 640), 'white')
-    for model in (*MODELS.values(), FILTERED_YOLO26, FILTERED_YOLO11, SIZEPN_MODEL):
+    for model in (*MODELS.values(), FILTERED_YOLO26, FILTERED_YOLO11, SIZEPN_MODEL, DIGIT_MODEL):
         model.predict(warmup, device=DEVICE, verbose=False)
     print('Mo http://127.0.0.1:8000 — Ctrl+C de dung', flush=True)
     ThreadingHTTPServer(('127.0.0.1', 8000), Handler).serve_forever()

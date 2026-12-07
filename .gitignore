@@ -1,6 +1,11 @@
 # Track only the files needed by the current application.
 /*
 !/server.py
+!/character_reader.py
+!/tests/
+/tests/*
+!/tests/test_character_reader.py
+!/tests/test_product_matching.py
 !/yolo_runtime.py
 !/excel_products.py
 !/product_ranking.py
@@ -14,12 +19,13 @@
 !/PRODUCT.md
 !/weights/
 /weights/*
-!/weights/weights.pt
-!/weights/weights.onnx
-!/weights/weightsyolov11.pt
-!/weights/weights_yolo26s_filtered.pt
-!/weights/weights_yolo11_filtered.pt
-!/weights/sizepn.pt
+!/weights/yolo26s_full.pt
+!/weights/yolo26s_full.onnx
+!/weights/yolo11m_full.pt
+!/weights/yolo26s_loai_dau_hang.pt
+!/weights/yolo11m_loai_dau_hang.pt
+!/weights/yolo_vung_ma_kich_thuoc.pt
+!/weights/yolo26m_chu_so.pt
 !/Database/
 /Database/*
 !/Database/Cole.xlsx
